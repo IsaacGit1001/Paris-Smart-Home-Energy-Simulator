@@ -9,7 +9,8 @@ import streamlit as st
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
-from simulator.household import appliances
+from simulator.household import appliances, household as household_config
+from simulator.supabase_client import get_supabase_client
 from simulator.energy_engine import generate_live_reading, get_operating_fraction
 from simulator.energy_manager import manage_energy
 from simulator.occupancy import generate_daily_occupancy
@@ -41,6 +42,56 @@ def make_environment(selected_date):
         {r["timestamp"]: r["outdoor_temperature_c"] for r in weather},
     )
 
+def save_completed_simulation():
+    """Save one completed 24-hour run and its household to Supabase."""
+    supabase = get_supabase_client()
+
+    household_payload = {
+        "household_code": household_config["household_id"],
+        "location": household_config["location"],
+        "household_type": household_config["household_type"],
+        "number_of_occupants": household_config["number_of_occupants"],
+        "number_of_bedrooms": household_config["number_of_bedrooms"],
+        "number_of_rooms": household_config["number_of_rooms"],
+        "heating_system": household_config["heating_system"],
+        "has_air_conditioner": household_config["has_air_conditioner"],
+        "simulation_interval_minutes": household_config["simulation_interval_minutes"],
+    }
+
+    household_result = (
+        supabase.table("households")
+        .upsert(household_payload, on_conflict="household_code")
+        .execute()
+    )
+    if not household_result.data:
+        raise RuntimeError("Supabase did not return the household record.")
+    household_id = household_result.data[0]["id"]
+
+    conventional_kwh = sum(
+        row["total_energy_kwh"] for row in st.session_state.conventional_records
+    )
+    smart_kwh = sum(
+        row["total_energy_kwh"] for row in st.session_state.smart_records
+    )
+    tariff = float(st.session_state.electricity_tariff)
+    conventional_cost = conventional_kwh * tariff
+    smart_cost = smart_kwh * tariff
+
+    simulation_payload = {
+        "household_id": household_id,
+        "simulation_date": st.session_state.live_date.isoformat(),
+        "interval_minutes": int(household_config["simulation_interval_minutes"]),
+        "electricity_tariff_eur_kwh": tariff,
+        "conventional_energy_kwh": conventional_kwh,
+        "smart_energy_kwh": smart_kwh,
+        "conventional_cost_eur": conventional_cost,
+        "smart_cost_eur": smart_cost,
+        "energy_saved_kwh": conventional_kwh - smart_kwh,
+        "cost_saved_eur": conventional_cost - smart_cost,
+        "status": "completed",
+    }
+    supabase.table("simulation_runs").insert(simulation_payload).execute()
+
 def initialise_state():
     today = date.today()
     defaults = {
@@ -56,6 +107,9 @@ def initialise_state():
         "radiator_heating_on": True,
         "smart_indoor_temperature_c": 18.0,
         "smart_radiator_heating_on": True,
+        "simulation_save_attempted": False,
+        "simulation_save_message": "",
+        "simulation_save_ok": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -78,6 +132,9 @@ def reset_simulation():
     st.session_state.radiator_heating_on = True
     st.session_state.smart_indoor_temperature_c = 18.0
     st.session_state.smart_radiator_heating_on = True
+    st.session_state.simulation_save_attempted = False
+    st.session_state.simulation_save_message = ""
+    st.session_state.simulation_save_ok = False
     st.session_state.live_occupancy, st.session_state.live_weather = make_environment(today)
 
 initialise_state()
@@ -206,6 +263,26 @@ with overview_tab:
 
             if len(st.session_state.conventional_records) >= 96:
                 st.session_state.live_running = False
+
+        # Save once only, after all 96 intervals have completed.
+        if (
+            len(st.session_state.conventional_records) == 96
+            and not st.session_state.simulation_save_attempted
+        ):
+            st.session_state.simulation_save_attempted = True
+            try:
+                save_completed_simulation()
+                st.session_state.simulation_save_ok = True
+                st.session_state.simulation_save_message = "Completed simulation saved to Supabase."
+            except Exception as error:
+                st.session_state.simulation_save_ok = False
+                st.session_state.simulation_save_message = f"Could not save simulation to Supabase: {error}"
+
+        if st.session_state.simulation_save_message:
+            if st.session_state.simulation_save_ok:
+                st.success(st.session_state.simulation_save_message)
+            else:
+                st.error(st.session_state.simulation_save_message)
 
         baseline = st.session_state.conventional_records
         smart = st.session_state.smart_records
