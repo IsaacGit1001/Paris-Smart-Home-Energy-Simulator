@@ -61,6 +61,7 @@ def save_completed_simulation():
     household_result = (
         supabase.table("households")
         .upsert(household_payload, on_conflict="household_code")
+        .select("id")
         .execute()
     )
     if not household_result.data:
