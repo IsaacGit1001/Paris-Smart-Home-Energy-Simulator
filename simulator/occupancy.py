@@ -1,143 +1,95 @@
-
-# ==========================================
-# PARIS SMART HOME ENERGY SIMULATOR
-# STAGE 2: REALISTIC OCCUPANCY SIMULATOR
-# ==========================================
-
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 import random
 
-
-# 1. HOUSEHOLD SETTINGS
-
 TOTAL_OCCUPANTS = 4
-
 SIMULATION_INTERVAL = 15
 
 
-# 2. GENERATE RANDOM DAILY SCHEDULE
-
 def generate_daily_schedule(simulation_date):
+    """
+    Build a repeatable daily occupancy schedule for four household members.
 
-    # Use the date as a random seed.
-    # This makes the same date produce the same schedule.
+    Weekdays: everyone leaves in the morning; two people return in the
+    afternoon; everyone is home in the evening.
+
+    Weekends: the household may have a short period when all four are away,
+    followed by a period with two people home, then everyone returns.
+
+    Departure/return times vary slightly by date, but remain fixed for that
+    date and do not change on Streamlit reruns.
+    """
+    if isinstance(simulation_date, datetime):
+        simulation_date = simulation_date.date()
 
     rng = random.Random(simulation_date.toordinal())
-
-    # Check whether it is a weekend
-
     is_weekend = simulation_date.weekday() >= 5
 
     if is_weekend:
+        departure = rng.randint(9 * 60, 10 * 60)          # 09:00–10:00
+        all_away_start = rng.randint(12 * 60, 13 * 60)    # 12:00–13:00
+        two_return = rng.randint(14 * 60, 15 * 60)        # 14:00–15:00
+        everyone_return = rng.randint(18 * 60, 19 * 60)   # 18:00–19:00
 
-        departure_minutes = rng.randrange(570, 631, 15)
+        # Four home -> two home -> zero home -> two home -> four home.
+        return [
+            (0, departure, 4),
+            (departure, all_away_start, 2),
+            (all_away_start, two_return, 0),
+            (two_return, everyone_return, 2),
+            (everyone_return, 24 * 60, 4),
+        ]
 
-        return_minutes = rng.randrange(720, 781, 15)
+    departure = rng.randint(7 * 60 + 30, 8 * 60 + 30)       # 07:30–08:30
+    first_return = rng.randint(15 * 60, 16 * 60)            # 15:00–16:00
+    everyone_return = rng.randint(18 * 60, 19 * 60)         # 18:00–19:00
 
-        return {
-            "is_weekend": True,
-            "departure": departure_minutes,
-            "return": return_minutes
-        }
+    # Four home -> nobody home -> two home -> four home.
+    return [
+        (0, departure, 4),
+        (departure, first_return, 0),
+        (first_return, everyone_return, 2),
+        (everyone_return, 24 * 60, 4),
+    ]
 
-    else:
-
-        departure_minutes = rng.randrange(450, 511, 15)
-
-        first_return_minutes = rng.randrange(870, 931, 15)
-
-        full_return_minutes = rng.randrange(1050, 1111, 15)
-
-        return {
-            "is_weekend": False,
-            "departure": departure_minutes,
-            "first_return": first_return_minutes,
-            "full_return": full_return_minutes
-        }
-
-
-# 3. CALCULATE PEOPLE AT HOME
 
 def get_occupants_at(timestamp, schedule):
+    """Return the number of people home at a given timestamp."""
+    minute_of_day = timestamp.hour * 60 + timestamp.minute
 
-    current_minutes = timestamp.hour * 60 + timestamp.minute
+    for start_minute, end_minute, occupants in schedule:
+        if start_minute <= minute_of_day < end_minute:
+            return occupants
 
-    if schedule["is_weekend"]:
+    return TOTAL_OCCUPANTS
 
-        if (
-            schedule["departure"]
-            <= current_minutes
-            < schedule["return"]
-        ):
-            return 2
-
-        return TOTAL_OCCUPANTS
-
-    else:
-
-        if current_minutes < schedule["departure"]:
-            return TOTAL_OCCUPANTS
-
-        elif current_minutes < schedule["first_return"]:
-            return 0
-
-        elif current_minutes < schedule["full_return"]:
-            return 2
-
-        else:
-            return TOTAL_OCCUPANTS
-
-
-# 4. GENERATE OCCUPANCY DATA FOR ONE DAY
 
 def generate_daily_occupancy(simulation_date):
+    """Generate 96 occupancy readings, one for each 15-minute interval."""
+    if isinstance(simulation_date, datetime):
+        simulation_date = simulation_date.date()
 
-    occupancy_records = []
-
-    start_time = datetime.combine(
-        simulation_date,
-        time(0, 0)
-    )
-
-    # Generate one random schedule for this day
-
-    daily_schedule = generate_daily_schedule(simulation_date)
-
-    # Generate 96 records (24 hours x 4 intervals)
+    schedule = generate_daily_schedule(simulation_date)
+    midnight = datetime.combine(simulation_date, time.min)
+    records = []
 
     for interval in range(96):
+        timestamp = midnight + timedelta(minutes=interval * SIMULATION_INTERVAL)
+        records.append({
+            "timestamp": timestamp,
+            "occupants_at_home": get_occupants_at(timestamp, schedule),
+        })
 
-        current_time = start_time + timedelta(
-            minutes=SIMULATION_INTERVAL * interval
-        )
+    return records
 
-        occupants = get_occupants_at(
-            current_time,
-            daily_schedule
-        )
-
-        record = {
-            "timestamp": current_time,
-            "occupants_at_home": occupants
-        }
-
-        occupancy_records.append(record)
-
-    return occupancy_records
-
-
-# 5. VALIDATE OCCUPANCY DATA
 
 def validate_occupancy(records):
-
+    """Check that a daily occupancy profile contains 96 valid readings."""
     if len(records) != 96:
         return False
 
     for record in records:
-
-        occupants = record["occupants_at_home"]
-
-        if occupants < 0 or occupants > TOTAL_OCCUPANTS:
+        occupants = record.get("occupants_at_home")
+        if not isinstance(occupants, int) or not 0 <= occupants <= TOTAL_OCCUPANTS:
             return False
 
     return True

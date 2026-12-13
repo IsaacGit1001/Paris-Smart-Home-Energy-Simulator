@@ -3,6 +3,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from datetime import date, datetime, timedelta
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -20,11 +21,35 @@ st.set_page_config(
     layout="wide",
 )
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 from simulator.household import appliances
-from simulator.energy_engine import calculate_interval_energy
+from simulator.energy_engine import (
+    calculate_interval_energy,
+    generate_live_reading,
+)
+from simulator.energy_manager import analyse_energy
+from simulator.occupancy import generate_daily_occupancy
+from simulator.weather import generate_daily_weather
+
+
+
+# Generate the virtual household's daily occupancy and weather profiles.
+# These profiles are used by the LIVE simulation, not the manual scenario sliders.
+LIVE_SIMULATION_DATE = date.today()
+LIVE_OCCUPANCY_RECORDS = generate_daily_occupancy(LIVE_SIMULATION_DATE)
+LIVE_WEATHER_RECORDS = generate_daily_weather(LIVE_SIMULATION_DATE)
+
+LIVE_OCCUPANCY_BY_TIME = {
+    record["timestamp"]: record["occupants_at_home"]
+    for record in LIVE_OCCUPANCY_RECORDS
+}
+LIVE_WEATHER_BY_TIME = {
+    record["timestamp"]: record["outdoor_temperature_c"]
+    for record in LIVE_WEATHER_RECORDS
+}
+
 
 APPLIANCE_NAMES = {
     "refrigerator": "Refrigerator",
@@ -33,9 +58,20 @@ APPLIANCE_NAMES = {
     "electric_radiator": "Electric Radiators",
     "washing_machine": "Washing Machine",
     "electric_kettle": "Electric Kettle",
+    "dishwasher": "Dishwasher",
+    "microwave": "Microwave",
+    "electric_oven": "Electric Oven",
+    "water_heater": "Water Heater",
+    "hot_plate_cooker": "Hot Plate Cooker",
+    "iron": "Electric Iron",
+    "laptop": "Laptop",
+    "air_conditioner": "Air Conditioner",
+    "hair_dryer": "Hair Dryer"
 }
 
 APPLIANCE_COLUMNS = list(APPLIANCE_NAMES)
+
+
 
 
 # -----------------------------------------
@@ -496,9 +532,255 @@ with st.sidebar:
 
 
 st.info(
-    f"Current scenario: {temperature}°C outdoors "
-    f"with {occupants} occupant(s) at home."
+    f"Manual scenario controls: {temperature}°C outdoors "
+    f"with {occupants} occupant(s) at home. "
+    "These sliders affect the separate scenario analysis below; "
+    "the live simulation uses the generated daily occupancy and weather profiles."
 )
+
+
+# -----------------------------------------
+# LIVE SIMULATION - FAST AND PRESENTATION MODES
+# -----------------------------------------
+
+st.divider()
+st.header("Live Household Energy Simulation")
+
+simulation_mode = st.selectbox(
+    "Simulation Speed",
+    ["Fast Mode (900×)", "Presentation Mode (17,280×)"],
+    key="live_simulation_mode"
+)
+
+if simulation_mode == "Fast Mode (900×)":
+    st.caption("Fast Mode: one 15-minute reading is generated every real second. A full day takes 96 seconds.")
+    readings_per_update = 1
+else:
+    st.caption("Presentation Mode: 96 readings are generated in five batches over approximately five seconds.")
+    readings_per_update = 20
+
+# Initialise persistent live-simulation state.
+if "live_running" not in st.session_state:
+    st.session_state.live_running = False
+if "live_timestamp" not in st.session_state:
+    st.session_state.live_timestamp = datetime.combine(
+        datetime.today().date(), datetime.min.time()
+    )
+if "live_records" not in st.session_state:
+    st.session_state.live_records = []
+
+# Start, pause and reset controls.
+start_col, pause_col, stop_col = st.columns(3)
+with start_col:
+    st.button(
+        "▶ Start / Resume", use_container_width=True,
+        key="live_start_button",
+        on_click=lambda: st.session_state.update(live_running=True)
+    )
+with pause_col:
+    st.button(
+        "⏸ Pause", use_container_width=True,
+        key="live_pause_button",
+        on_click=lambda: st.session_state.update(live_running=False)
+    )
+with stop_col:
+    def stop_live_simulation():
+        st.session_state.live_running = False
+        st.session_state.live_records = []
+        st.session_state.live_timestamp = datetime.combine(
+            datetime.today().date(), datetime.min.time()
+        )
+
+    st.button(
+        "⏹ Stop / Reset", use_container_width=True,
+        key="live_stop_button", on_click=stop_live_simulation
+    )
+
+@st.fragment(run_every="1s")
+def live_monitor():
+    """Generate live readings at the selected presentation speed."""
+
+    if st.session_state.live_running:
+        remaining = 96 - len(st.session_state.live_records)
+        batch_size = min(readings_per_update, remaining)
+
+        for _ in range(batch_size):
+            # Use the generated daily profiles so live occupancy
+            # and outdoor temperature change throughout the virtual day.
+            simulated_timestamp = st.session_state.live_timestamp
+            live_occupants = LIVE_OCCUPANCY_BY_TIME.get(
+                simulated_timestamp, 4
+            )
+            live_temperature = LIVE_WEATHER_BY_TIME.get(
+                simulated_timestamp, 10.0
+            )
+
+            reading = generate_live_reading(
+                appliances,
+                simulated_timestamp,
+                live_occupants,
+                live_temperature
+            )
+
+            # Apply the dashboard's appliance ON/OFF switches.
+            for appliance_name, is_enabled in appliance_enabled.items():
+                if not is_enabled:
+                    reading["appliance_energy_kwh"][appliance_name] = 0.0
+
+            reading["total_energy_kwh"] = round(
+                sum(reading["appliance_energy_kwh"].values()), 4
+            )
+            reading["total_power_kw"] = round(
+                reading["total_energy_kwh"] / (15 / 60), 4
+            )
+
+            st.session_state.live_records.append(reading)
+            st.session_state.live_timestamp += timedelta(minutes=15)
+
+        # Stop automatically after one complete simulated day (96 readings).
+        if len(st.session_state.live_records) >= 96:
+            st.session_state.live_running = False
+
+    if st.session_state.live_records:
+        latest = st.session_state.live_records[-1]
+        total_live_energy = sum(
+            record["total_energy_kwh"]
+            for record in st.session_state.live_records
+        )
+
+        metric_a, metric_b, metric_c, metric_d = st.columns(4)
+        metric_a.metric(
+            "Simulation Time (hrs)",
+            latest["timestamp"].strftime("%H:%M")
+        )
+        metric_b.metric(
+            "Latest Energy Reading",
+            f'{latest["total_energy_kwh"]:.3f} kWh'
+        )
+        metric_c.metric(
+            "Current Power Demand",
+            f'{latest["total_power_kw"]:.3f} kW'
+        )
+        metric_d.metric("Total Energy Since Start", f"{total_live_energy:.3f} kWh")
+
+        condition_a, condition_b = st.columns(2)
+        condition_a.metric(
+            "Current Occupancy",
+            f'{latest["occupants_at_home"]} / 4 people'
+        )
+        condition_b.metric(
+            "Outdoor Temperature",
+            f'{latest["outdoor_temperature_c"]:.1f} °C'
+        )
+
+        # Intelligent analysis of the latest live reading.
+        energy_analysis = analyse_energy(latest, appliances)
+
+        st.subheader("Intelligent Energy Management")
+        st.caption("Rule-based analysis of the latest simulated reading.")
+
+        if energy_analysis["alerts"]:
+            for alert in energy_analysis["alerts"]:
+                st.warning(alert)
+        else:
+            st.success("No high-demand alert for the latest reading.")
+
+        for recommendation in energy_analysis["recommendations"]:
+            st.info(recommendation)
+
+        live_dataframe = pd.DataFrame([
+            {
+                "Time": record["timestamp"],
+                "Energy (kWh)": record["total_energy_kwh"]
+            }
+            for record in st.session_state.live_records
+        ])
+
+        st.subheader("Live Graph — Household Energy Consumption")
+        st.caption("Electricity consumed during each simulated 15-minute interval.")
+        live_fig, live_ax = plt.subplots(figsize=(11, 4))
+        live_ax.plot(
+            live_dataframe["Time"], live_dataframe["Energy (kWh)"],
+            marker="o", linewidth=2
+        )
+        live_ax.set_title("Energy Consumption per 15-Minute Interval")
+        live_ax.set_xlabel("Simulation Time (hours)")
+        live_ax.set_ylabel("Energy Consumed (kWh)")
+        live_ax.grid(True, alpha=0.3)
+        live_fig.autofmt_xdate()
+        live_fig.tight_layout()
+        st.pyplot(live_fig, use_container_width=True)
+        plt.close(live_fig)
+
+        live_appliance_dataframe = pd.DataFrame([
+            {
+                "timestamp": record["timestamp"],
+                **record["appliance_energy_kwh"],
+                "total_energy_kwh": record["total_energy_kwh"]
+            }
+            for record in st.session_state.live_records
+        ])
+
+        st.subheader("Chart 1 — Cumulative Household Energy Consumption")
+        st.caption("Total electricity accumulated from the beginning of this simulated day.")
+        cumulative_dataframe = live_dataframe.copy()
+        cumulative_dataframe["Cumulative Energy (kWh)"] = cumulative_dataframe["Energy (kWh)"].cumsum()
+        cumulative_fig, cumulative_ax = plt.subplots(figsize=(11, 4))
+        cumulative_ax.plot(
+            cumulative_dataframe["Time"],
+            cumulative_dataframe["Cumulative Energy (kWh)"], linewidth=2
+        )
+        cumulative_ax.set_title("Total Energy Accumulated Since Start")
+        cumulative_ax.set_xlabel("Simulation Time (hours)")
+        cumulative_ax.set_ylabel("Cumulative Energy (kWh)")
+        cumulative_ax.grid(True, alpha=0.3)
+        cumulative_fig.autofmt_xdate()
+        cumulative_fig.tight_layout()
+        st.pyplot(cumulative_fig, use_container_width=True)
+        plt.close(cumulative_fig)
+
+        st.subheader("Chart 2 — Appliance Energy Consumption Breakdown")
+        st.caption("Each appliance's share of total electricity consumed so far.")
+        live_appliance_totals = live_appliance_dataframe[APPLIANCE_COLUMNS].sum()
+        positive_live_totals = live_appliance_totals[live_appliance_totals > 0]
+
+        if not positive_live_totals.empty and total_live_energy > 0:
+            donut_fig, donut_ax = plt.subplots(figsize=(9, 6))
+            wedges, _ = donut_ax.pie(
+                positive_live_totals.values, startangle=90,
+                wedgeprops={"width": 0.42}
+            )
+            donut_ax.text(
+                0, 0, f"{total_live_energy:.2f}\nkWh",
+                ha="center", va="center", fontsize=18, fontweight="bold"
+            )
+            legend_labels = [
+                f"{APPLIANCE_NAMES[name]}: {value / total_live_energy * 100:.1f}%"
+                for name, value in positive_live_totals.items()
+            ]
+            donut_ax.legend(
+                wedges, legend_labels, loc="center left",
+                bbox_to_anchor=(1, 0.5), frameon=False
+            )
+            donut_ax.set_title("Share of Cumulative Energy Consumption by Appliance")
+            donut_ax.set_ylabel("Energy share (%)")
+            donut_ax.set_aspect("equal")
+            donut_fig.tight_layout()
+            st.pyplot(donut_fig, use_container_width=True)
+            plt.close(donut_fig)
+        else:
+            st.info("No appliance consumption to display yet.")
+
+        st.progress(len(st.session_state.live_records) / 96)
+        st.caption(
+            f"Simulated day progress: {len(st.session_state.live_records)} / 96 readings"
+        )
+        if len(st.session_state.live_records) == 96:
+            st.success("Complete simulated day: 24 hours of readings generated.")
+    else:
+        st.info("Select a simulation speed and press Start to begin.")
+
+live_monitor()
 
 
 # -----------------------------------------
@@ -582,125 +864,25 @@ c.metric(
 
 
 # -----------------------------------------
-# 11. CHART 1: DAILY CONSUMPTION LINE GRAPH
+# 11-12. LIVE CHARTS
 # -----------------------------------------
-
-st.divider()
-
-st.subheader(
-    "Chart 1 — Daily Electricity Consumption"
-)
-
-st.line_chart(
-    simulation_data.set_index("timestamp")[
-        "total_energy_kwh"
-    ]
-)
+# The three live charts are rendered inside live_monitor() above,
+# so they refresh together with each new simulated reading.
 
 
 # -----------------------------------------
-# 12. CHART 2: APPLIANCE BAR CHART
+# 13. PEAK-HOUR OBSERVATION
 # -----------------------------------------
 
-st.subheader(
-    "Chart 2 — Energy Consumption by Appliance"
-)
-
-named_totals = appliance_totals.rename(
-    index=APPLIANCE_NAMES
-)
-
-st.bar_chart(named_totals)
-
-
-# -----------------------------------------
-# 13. CHART 3: APPLIANCE ENERGY SHARE DONUT
-# -----------------------------------------
-
-st.divider()
-
-st.subheader(
-    "Chart 3 — Appliance Energy Share"
-)
-
-st.write(
-    "Each segment shows an appliance's percentage "
-    "of total simulated electricity use."
-)
-
-positive = named_totals[
-    named_totals > 0
-]
-
-if not positive.empty:
-
-    fig, ax = plt.subplots(
-        figsize=(7, 5)
-    )
-
-    wedges, _ = ax.pie(
-        positive.values,
-        startangle=90,
-        wedgeprops={"width": 0.42}
-    )
-
-    ax.text(
-        0,
-        0,
-        f"{daily_energy:.2f}\nkWh",
-        ha="center",
-        va="center",
-        fontsize=15
-    )
-
-    legend_labels = [
-        f"{name}: {value / positive.sum() * 100:.1f}%"
-        for name, value in positive.items()
-    ]
-
-    ax.legend(
-        wedges,
-        legend_labels,
-        loc="center left",
-        bbox_to_anchor=(1, 0.5),
-        frameon=False
-    )
-
-    ax.set_aspect("equal")
-
-    fig.tight_layout()
-
-    st.pyplot(fig)
-
-    plt.close(fig)
-
-else:
-
-    st.info(
-        "All appliances are switched off. "
-        "There is no consumption to display."
-    )
-
-
-# -----------------------------------------
-# 14. CHART 4: HOURLY ENERGY CONSUMPTION
-# -----------------------------------------
-
-st.divider()
-
-st.subheader(
-    "Chart 4 — Hourly Electricity Consumption"
-)
+# Calculate the highest-consumption hour without adding another chart.
 
 hourly = simulation_data.copy()
 
-hourly["hour"] = hourly[
-    "timestamp"
-].dt.hour
+hourly["hour"] = hourly["timestamp"].dt.hour
 
-hourly_totals = hourly.groupby(
-    "hour"
-)["total_energy_kwh"].sum()
+hourly_totals = hourly.groupby("hour")[
+    "total_energy_kwh"
+].sum()
 
 hourly_totals = hourly_totals.reindex(
     range(24),
@@ -712,85 +894,11 @@ hourly_totals.index = [
     for hour in hourly_totals.index
 ]
 
-st.bar_chart(hourly_totals)
-
 peak_hour = hourly_totals.idxmax()
 
 st.write(
-    f"Highest simulated hourly consumption "
-    f"occurs at **{peak_hour}** "
-    f"({hourly_totals.max():.2f} kWh)."
-)
-
-
-# -----------------------------------------
-# 15. CHART 5: SCENARIO COMPARISON
-# -----------------------------------------
-
-st.divider()
-
-st.subheader(
-    "Chart 5 — Baseline vs. Hypothetical "
-    "Energy-Saving Scenario"
-)
-
-st.write(
-    "Compare the current appliance settings with "
-    "a hypothetical 10% reduction in electric radiator energy use."
-)
-
-saving_data = simulation_data.copy()
-
-# Hypothetical reduction in radiator consumption.
-
-saving_data["electric_radiator"] = (
-    saving_data["electric_radiator"] * 0.90
-)
-
-baseline_total = float(
-    simulation_data[
-        APPLIANCE_COLUMNS
-    ].sum().sum()
-)
-
-saving_total = float(
-    saving_data[
-        APPLIANCE_COLUMNS
-    ].sum().sum()
-)
-
-comparison = pd.DataFrame({
-
-    "Daily energy (kWh)": [
-        baseline_total,
-        saving_total
-    ]
-
-}, index=[
-    "Current settings",
-    "10% less radiator energy"
-])
-
-st.bar_chart(comparison)
-
-saved_kwh = (
-    baseline_total - saving_total
-)
-
-saved_pct = (
-    100 * saved_kwh / baseline_total
-    if baseline_total else 0
-)
-
-st.metric(
-    "Hypothetical daily energy reduction",
-    f"{saved_kwh:.2f} kWh",
-    f"{saved_pct:.1f}% of baseline"
-)
-
-st.caption(
-    "Illustrative what-if calculation only. "
-    "It does not predict actual savings or indoor comfort."
+    f"Highest simulated hourly consumption occurs at "
+    f"**{peak_hour}** ({hourly_totals.max():.2f} kWh)."
 )
 
 
