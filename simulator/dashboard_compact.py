@@ -144,8 +144,8 @@ st.title("🏠 Paris Smart Home Energy")
 st.caption("LIVE HOUSEHOLD MONITORING · SIMULATED DATA")
 st.markdown("Monitor household electricity use and evaluate the impact of intelligent energy management.")
 
-overview_tab, performance_tab, appliances_tab, assistant_tab = st.tabs([
-    "Overview", "Performance Evaluation", "Appliance Analysis", "Assistant & Settings"
+performance_tab, overview_tab, appliances_tab, assistant_tab = st.tabs([
+    "Performance Evaluation", "Overview", "Appliance Analysis", "Assistant & Settings"
 ])
 
 with overview_tab:
@@ -274,16 +274,17 @@ with overview_tab:
             try:
                 save_completed_simulation()
                 st.session_state.simulation_save_ok = True
-                st.session_state.simulation_save_message = "Completed simulation saved to Supabase."
+                st.session_state.simulation_save_message = "Simulation data saved"
             except Exception as error:
                 st.session_state.simulation_save_ok = False
-                st.session_state.simulation_save_message = f"Could not save simulation to Supabase: {error}"
+                st.session_state.simulation_save_message = "Simulation data could not be saved. Please try again."
 
         if st.session_state.simulation_save_message:
             if st.session_state.simulation_save_ok:
-                st.success(st.session_state.simulation_save_message)
+                st.toast("Simulation data saved", icon="✅", duration=4)
             else:
-                st.error(st.session_state.simulation_save_message)
+                st.toast("Simulation data could not be saved. Please try again.", icon="⚠️", duration=4)
+            st.session_state.simulation_save_message = None
 
         baseline = st.session_state.conventional_records
         smart = st.session_state.smart_records
@@ -326,12 +327,14 @@ with overview_tab:
                 times,
                 [r["total_energy_kwh"] for r in baseline],
                 label="Conventional",
+                color="orange",
                 linewidth=1.5,
             )
             ax.plot(
                 times,
                 [r["total_energy_kwh"] for r in smart],
                 label="Smart management",
+                color="green",
                 linewidth=1.7,
             )
             tick_step = max(1, len(times) // 8)
